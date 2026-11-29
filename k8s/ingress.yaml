@@ -1,0 +1,85 @@
+# Backend Ingress - the AWS Load Balancer Controller alternative.
+#
+# ---------------------------------------------------------------------------
+# READ THIS BEFORE ENABLING
+#
+# The deployed architecture does NOT use this Ingress. The Application Load
+# Balancer is provisioned by Terraform in the starttech-infra repository, and
+# traffic reaches the pods through the NodePort defined in service.yaml.
+#
+# That choice exists because of an ordering constraint. CloudFront must know
+# the ALB's DNS name at apply time to configure its ALB-Backend origin. An
+# Ingress-created load balancer does not exist until after the cluster is
+# running, so using one would force either a second `terraform apply` or a
+# data-source lookup with retries, and would leave an AWS resource that
+# Terraform does not own. The assessment permits either approach.
+#
+# This manifest is kept because it is the idiomatic Kubernetes answer and
+# documents the migration path. Without the AWS Load Balancer Controller
+# installed it is inert: the object is created, no ALB is provisioned, and
+# nothing else is affected.
+#
+# To switch to this approach:
+#   1. Install the AWS Load Balancer Controller (needs an IAM OIDC provider
+#      and an IRSA role).
+#   2. Change service.yaml from NodePort to ClusterIP and drop the nodePort.
+#   3. Remove the aws_lb, aws_lb_target_group, aws_lb_listener and
+#      aws_autoscaling_attachment resources from starttech-infra.
+#   4. Feed the resulting ALB DNS name into the CloudFront ALB-Backend origin,
+#      which now needs a second apply or a data-source lookup.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: backend-api
+  namespace: default
+  labels:
+    app: backend-api
+    app.kubernetes.io/name: backend-api
+    app.kubernetes.io/part-of: starttech
+  annotations:
+    # Internet-facing, since CloudFront reaches it from outside the VPC.
+    alb.ingress.kubernetes.io/scheme: internet-facing
+
+    # ip targets the pod ENIs directly, skipping the kube-proxy hop that
+    # instance mode requires.
+    alb.ingress.kubernetes.io/target-type: ip
+
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+
+    # Matches the Terraform target group: the unprefixed health endpoint,
+    # because this check reaches the pod directly rather than through
+    # CloudFront and so has no /api prefix.
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: '15'
+    alb.ingress.kubernetes.io/healthcheck-timeout-seconds: '5'
+    alb.ingress.kubernetes.io/healthy-threshold-count: '2'
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: '3'
+    alb.ingress.kubernetes.io/success-codes: '200'
+
+    alb.ingress.kubernetes.io/load-balancer-name: starttech-alb-ingress
+    alb.ingress.kubernetes.io/tags: Project=starttech,ManagedBy=aws-load-balancer-controller
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          # CloudFront forwards the full path, so the backend sees /api/v1/...
+          # exactly as the browser sent it.
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: backend-api
+                port:
+                  number: 8080
+
+          # Unprefixed health endpoint, for the load balancer's own checks.
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: backend-api
+                port:
+                  number: 8080

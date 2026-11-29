@@ -1,0 +1,44 @@
+# Non-secret runtime configuration for the backend.
+#
+# Values marked __PLACEHOLDER__ are substituted at deploy time from the
+# starttech-infra Terraform outputs - see scripts/deploy-backend.sh and
+# .github/workflows/backend-ci-cd.yml. Secrets (MONGO_URI, JWT_SECRET_KEY)
+# are NOT here; they live in the backend-secrets Secret, created out of band.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: default
+  labels:
+    app: backend-api
+    app.kubernetes.io/name: backend-api
+    app.kubernetes.io/part-of: starttech
+data:
+  PORT: "8080"
+  DB_NAME: "much_todo_db"
+
+  # --- ElastiCache ---------------------------------------------------------
+  # REDIS_HOST is the hostname on its own, which is the variable name the
+  # assessment specifies. REDIS_ADDR is host:port, which is what the Golang
+  # config struct actually unmarshals. Both are set so the manifest matches
+  # the specification and the application still works.
+  REDIS_HOST: "__REDIS_HOST__"
+  REDIS_ADDR: "__REDIS_ADDR__"
+  ENABLE_CACHE: "true"
+
+  # --- Cookies and CORS ----------------------------------------------------
+  # The frontend and the API are served from the same CloudFront domain, so
+  # requests are same-origin and CORS is effectively unused in production.
+  # The origin is still listed for correctness and for any direct API client.
+  ALLOWED_ORIGINS: "__CLOUDFRONT_URL__"
+  COOKIE_DOMAINS: "__CLOUDFRONT_DOMAIN__"
+
+  # Viewers always reach CloudFront over HTTPS, so session cookies are issued
+  # with the Secure attribute.
+  SECURE_COOKIE: "true"
+
+  # --- Logging -------------------------------------------------------------
+  # JSON to stdout, so Container Insights or FluentBit can parse it without a
+  # custom grok pattern.
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "json"

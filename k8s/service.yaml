@@ -1,0 +1,43 @@
+# Backend Service.
+#
+# Exposed as a NodePort because the Application Load Balancer is provisioned
+# by Terraform in the starttech-infra repository, and its target group
+# forwards to this fixed port on every worker node. That ordering is
+# deliberate: CloudFront needs the ALB's DNS name at apply time, which an
+# Ingress-created load balancer cannot provide.
+#
+#   CloudFront /api/*  ->  ALB :80  ->  node :30080  ->  Service  ->  pod :8080
+#
+# nodePort MUST match var.backend_node_port in starttech-infra. Change one and
+# you must change the other, or the target group health check fails.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-api
+  namespace: default
+  labels:
+    app: backend-api
+    app.kubernetes.io/name: backend-api
+    app.kubernetes.io/part-of: starttech
+spec:
+  type: NodePort
+
+  # Cluster (the default) lets any node accept traffic and forward it to a pod
+  # on another node, so the ALB can health-check every node regardless of
+  # where pods happen to be scheduled. Local would preserve the client source
+  # IP but black-hole nodes without a local pod.
+  externalTrafficPolicy: Cluster
+
+  selector:
+    app: backend-api
+
+  ports:
+    - name: http
+      protocol: TCP
+      # Port the Service is reachable on inside the cluster.
+      port: 8080
+      # Container port, as required by the assessment.
+      targetPort: 8080
+      # Fixed so the Terraform target group can target it. Kubernetes only
+      # permits 30000-32767.
+      nodePort: 30080

@@ -1,0 +1,33 @@
+# Keeps the build context small and prevents secrets or build artefacts from
+# ever entering an image layer.
+
+# --- Secrets and local configuration ---
+.env
+*.env
+!.env.example
+*.pem
+*.key
+
+# --- Not needed to compile the binary ---
+Makefile
+README.md
+Dockerfile
+.dockerignore
+
+# Tests run in the pipeline before the image is built, not inside it.
+**/*_test.go
+**/*_test.go.cp
+
+# --- Build artefacts and editor noise ---
+bin/
+much-to-do
+*.exe
+*.test
+*.out
+coverage.*
+.git
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+*.swp

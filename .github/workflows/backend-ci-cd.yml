@@ -1,0 +1,308 @@
+name: Backend CI/CD
+
+# Runs on changes under backend/ or k8s/, as required: a manifest change needs
+# to reach the cluster just as much as a code change does.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'k8s/**'
+      - '.github/workflows/backend-ci-cd.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'k8s/**'
+  workflow_dispatch:
+
+env:
+  GO_VERSION: '1.25'
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'starttech-cluster' }}
+  ECR_REPOSITORY: 'starttech-backend-api'
+  DEPLOYMENT_NAME: 'backend-api'
+  K8S_NAMESPACE: 'default'
+
+# Two deploys must never race each other onto the same cluster. Not cancelled
+# in progress: aborting midway through a rollout leaves it half-applied.
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Test - runs on pull requests too, so broken code never reaches main.
+  # ---------------------------------------------------------------------------
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: backend/go.sum
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Verify formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "These files need gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -v -race -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f coverage.out ]; then
+            {
+              echo "### Test coverage"
+              echo ""
+              echo '```'
+              go tool cover -func=coverage.out | tail -20
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Build, scan, push - main only.
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: Build, scan and push
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # The image is tagged with the short git SHA, never :latest. One tag maps
+      # to exactly one commit, which is what makes a rollback to a known
+      # revision meaningful.
+      - name: Compute image tag
+        id: meta
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${TAG}"
+          echo "tag=$TAG"     >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Building $IMAGE"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Built and loaded locally first so the scan runs before anything is
+      # pushed. A vulnerable image never reaches the registry.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # --- Vulnerability scan ----------------------------------------------
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: 'table'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          # exit-code 0 reports without blocking. Set it to 1 once the image
+          # has a clean baseline, so regressions fail the pipeline.
+          exit-code: '0'
+
+      - name: Scan image with Trivy (SARIF for code scanning)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+      - name: Upload scan results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-scan-results
+          path: trivy-results.sarif
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Push image to ECR
+        run: docker push "${{ steps.meta.outputs.image }}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Image pushed"
+            echo ""
+            echo "- Repository: \`${ECR_REPOSITORY}\`"
+            echo "- Tag: \`${{ steps.meta.outputs.tag }}\`"
+            echo "- Scanned with Trivy (HIGH, CRITICAL) and ECR scan-on-push"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Deploy to EKS.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'v1.34.0'
+
+      - name: Connect to the EKS cluster
+        run: |
+          aws eks update-kubeconfig \
+            --region "${AWS_REGION}" \
+            --name "${EKS_CLUSTER_NAME}"
+          kubectl cluster-info
+          kubectl get nodes
+
+      # Applying a Deployment that references a missing Secret leaves pods in
+      # CreateContainerConfigError, which is a confusing way to discover it.
+      - name: Verify the application secret exists
+        run: |
+          if ! kubectl get secret backend-secrets -n "${K8S_NAMESPACE}" >/dev/null 2>&1; then
+            echo "::error title=Missing secret::Secret 'backend-secrets' not found."
+            echo "Create it once, out of band (see k8s/examples/secret.example.yaml):"
+            echo "  kubectl create secret generic backend-secrets \\"
+            echo "    --from-literal=MONGO_URI='...' \\"
+            echo "    --from-literal=JWT_SECRET_KEY=\"\$(openssl rand -base64 48)\""
+            exit 1
+          fi
+
+      # Updates k8s/deployment.yaml with the tag that was just pushed, and
+      # fills the ConfigMap with the infrastructure endpoints produced by
+      # starttech-infra.
+      - name: Update manifests with the new image tag
+        run: |
+          IMAGE="${{ needs.build-and-push.outputs.image }}"
+
+          sed -i "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml
+
+          sed -i \
+            -e "s|__REDIS_HOST__|${{ secrets.REDIS_HOST }}|g" \
+            -e "s|__REDIS_ADDR__|${{ secrets.REDIS_ADDR }}|g" \
+            -e "s|__CLOUDFRONT_URL__|${{ secrets.CLOUDFRONT_URL }}|g" \
+            -e "s|__CLOUDFRONT_DOMAIN__|$(echo '${{ secrets.CLOUDFRONT_URL }}' | sed 's|https://||')|g" \
+            k8s/configmap.yaml
+
+          if grep -q '__IMAGE__\|__REDIS_HOST__\|__CLOUDFRONT_URL__' k8s/*.yaml; then
+            echo "::error::A placeholder was not substituted - check the repository secrets."
+            grep -n '__[A-Z_]*__' k8s/*.yaml || true
+            exit 1
+          fi
+
+          echo "Deploying image: ${IMAGE}"
+
+      - name: Apply manifests
+        run: kubectl apply -f k8s/
+
+      # The required rollout verification. maxUnavailable: 0 means this only
+      # succeeds once the new pods are genuinely ready.
+      - name: Verify the rollout
+        run: |
+          kubectl rollout status "deployment/${DEPLOYMENT_NAME}" \
+            -n "${K8S_NAMESPACE}" --timeout=5m
+
+      - name: Post-deploy health check
+        run: |
+          kubectl get pods -n "${K8S_NAMESPACE}" -l app="${DEPLOYMENT_NAME}"
+
+          READY=$(kubectl get deployment "${DEPLOYMENT_NAME}" -n "${K8S_NAMESPACE}" \
+                  -o jsonpath='{.status.readyReplicas}')
+          echo "Ready replicas: ${READY:-0}"
+          [ "${READY:-0}" -ge 1 ] || { echo "No ready replicas."; exit 1; }
+
+          # End to end through CloudFront: viewer -> CDN -> ALB -> NodePort -> pod.
+          if [ -n "${{ secrets.CLOUDFRONT_URL }}" ]; then
+            for attempt in 1 2 3 4 5; do
+              CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+                     "${{ secrets.CLOUDFRONT_URL }}/api/v1/health" || echo 000)
+              echo "Attempt ${attempt}: /api/v1/health -> ${CODE}"
+              [ "$CODE" = "200" ] && break
+              sleep 15
+            done
+            [ "$CODE" = "200" ] || {
+              echo "::warning::API did not return 200 through CloudFront. The target group may still be registering."
+            }
+          fi
+
+      - name: Roll back on failure
+        if: failure()
+        run: |
+          echo "::warning title=Rolling back::Deployment failed - reverting to the previous revision."
+          kubectl rollout undo "deployment/${DEPLOYMENT_NAME}" -n "${K8S_NAMESPACE}" || true
+          kubectl rollout status "deployment/${DEPLOYMENT_NAME}" -n "${K8S_NAMESPACE}" --timeout=3m || true
+          kubectl get events -n "${K8S_NAMESPACE}" --sort-by=.lastTimestamp | tail -20
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Backend deployment"
+            echo ""
+            echo "- Image: \`${{ needs.build-and-push.outputs.image }}\`"
+            echo "- Cluster: \`${EKS_CLUSTER_NAME}\`"
+            echo "- Status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

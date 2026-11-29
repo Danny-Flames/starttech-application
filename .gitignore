@@ -1,0 +1,45 @@
+# --- Secrets -----------------------------------------------------------------
+.env
+.env.local
+.env.*.local
+!.env.example
+*.pem
+*.key
+kubeconfig
+secret.yaml
+secrets.yaml
+
+# --- Node / frontend ---------------------------------------------------------
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+npm-debug.log*
+yarn-error.log*
+npm-audit.json
+
+# --- Go / backend ------------------------------------------------------------
+bin/
+much-to-do
+*.exe
+*.test
+*.out
+coverage.*
+*.coverprofile
+
+# --- Kubernetes --------------------------------------------------------------
+# Manifests rendered with real values substituted. Only the templated
+# originals in k8s/ are committed.
+k8s/**/*.rendered.yaml
+*.bak
+
+# --- Tooling -----------------------------------------------------------------
+trivy-results.sarif
+
+# --- Editors and OS ----------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

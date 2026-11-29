@@ -1,0 +1,225 @@
+# Backend API deployment.
+#
+# The image reference is rewritten on every deploy by the backend pipeline,
+# which substitutes the ECR URL and the git SHA for __IMAGE__. Tagging by
+# commit rather than :latest is what makes a rollback meaningful - every
+# release maps to exactly one immutable image.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-api
+  namespace: default
+  labels:
+    app: backend-api
+    app.kubernetes.io/name: backend-api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: starttech
+spec:
+  replicas: 2
+
+  # Rolling update as specified: bring one new pod up before removing an old
+  # one, and never drop below the declared replica count. maxUnavailable: 0
+  # is what makes the deploy zero-downtime.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+  # How long a new ReplicaSet has to become available before the rollout is
+  # marked failed. Without this, `kubectl rollout status` waits forever on a
+  # broken image.
+  progressDeadlineSeconds: 300
+
+  revisionHistoryLimit: 10
+
+  selector:
+    matchLabels:
+      app: backend-api
+
+  template:
+    metadata:
+      labels:
+        app: backend-api
+        app.kubernetes.io/name: backend-api
+        app.kubernetes.io/part-of: starttech
+    spec:
+      # Spread replicas across nodes so losing one node cannot take out every
+      # pod. ScheduleAnyway rather than DoNotSchedule, so a single-node
+      # cluster still schedules.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: backend-api
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: backend-api
+          # Substituted by the pipeline with
+          # <account>.dkr.ecr.<region>.amazonaws.com/starttech-backend-api:<sha>
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          # --- Configuration ----------------------------------------------
+          # Non-secret values come from the backend-config ConfigMap, secrets
+          # from the backend-secrets Secret. Keys are listed individually
+          # rather than with envFrom so the manifest documents exactly what
+          # the application consumes.
+          env:
+            - name: PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: PORT
+
+            - name: DB_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: DB_NAME
+
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: REDIS_HOST
+
+            - name: REDIS_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: REDIS_ADDR
+
+            - name: ENABLE_CACHE
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: ENABLE_CACHE
+
+            - name: ALLOWED_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: ALLOWED_ORIGINS
+
+            - name: COOKIE_DOMAINS
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: COOKIE_DOMAINS
+
+            - name: SECURE_COOKIE
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: SECURE_COOKIE
+
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: LOG_LEVEL
+
+            - name: LOG_FORMAT
+              valueFrom:
+                configMapKeyRef:
+                  name: backend-config
+                  key: LOG_FORMAT
+
+            # --- Secrets -------------------------------------------------
+            # Created out of band, never committed:
+            #   kubectl create secret generic backend-secrets \
+            #     --from-literal=MONGO_URI='...' \
+            #     --from-literal=JWT_SECRET_KEY='...'
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: MONGO_URI
+
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: JWT_SECRET_KEY
+
+          # --- Probes --------------------------------------------------------
+          # Liveness is deliberately shallow. /ping always returns 200 if the
+          # process is up, so a MongoDB outage cannot make the kubelet start
+          # killing healthy pods and turn a database blip into a CrashLoop.
+          #
+          # Readiness is the deep check. /health pings MongoDB and returns 503
+          # when it is unreachable, so an affected pod is pulled out of the
+          # Service endpoints and the ALB stops sending it traffic, while the
+          # process stays alive and recovers on its own.
+          startupProbe:
+            httpGet:
+              path: /ping
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              # No CPU limit on purpose: a CPU limit throttles the container
+              # under burst even when the node has spare capacity. The request
+              # still guarantees a share. Memory is capped, because memory
+              # cannot be throttled - it is OOM-killed instead.
+              memory: 512Mi
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+          # readOnlyRootFilesystem is on, so anything that needs to write gets
+          # an explicit writable mount. The Go runtime occasionally uses /tmp.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+      # Gives in-flight requests time to finish once the pod is removed from
+      # the Service endpoints. The application shuts down gracefully.
+      terminationGracePeriodSeconds: 30

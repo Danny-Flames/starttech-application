@@ -1,0 +1,175 @@
+name: Frontend CI/CD
+
+# Runs on changes under frontend/, as required.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/frontend-ci-cd.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+  workflow_dispatch:
+
+env:
+  NODE_VERSION: '22'
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+  # Relative on purpose. One CloudFront distribution serves this bundle from
+  # S3 and proxies /api/* to the ALB, so the browser calls the API on the same
+  # origin it loaded the page from. An absolute http:// URL here would be
+  # blocked by the browser's mixed-content policy.
+  #
+  # Vite inlines VITE_* variables at build time, so this must be set on the
+  # build step - it cannot be changed in a built artefact.
+  VITE_API_BASE_URL: '/api/v1'
+
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    name: Build and deploy frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      # --- Install --------------------------------------------------------
+      # npm ci, not npm install: it installs exactly what package-lock.json
+      # pins and fails if the lockfile is out of sync, so CI can never
+      # silently resolve a different dependency tree than local development.
+      - name: Install dependencies
+        run: npm ci
+
+      # --- Security scan ----------------------------------------------------
+      - name: Security audit
+        run: |
+          npm audit --audit-level=high || AUDIT_FAILED=1
+          npm audit --json > npm-audit.json || true
+          if [ "${AUDIT_FAILED:-0}" = "1" ]; then
+            echo "::warning title=npm audit::High or critical advisories found - see the uploaded report."
+          fi
+          {
+            echo "### npm audit"
+            echo ""
+            npm audit --audit-level=high 2>&1 | head -40 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+        # Advisory, not a gate. A new advisory in a transitive dependency
+        # should be visible without blocking an otherwise healthy deploy.
+        continue-on-error: true
+
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: npm-audit-report
+          path: frontend/npm-audit.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # --- Build ------------------------------------------------------------
+      - name: Type check and build
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ env.VITE_API_BASE_URL }}
+
+      - name: Verify build output
+        run: |
+          test -d dist || { echo "No dist/ directory produced."; exit 1; }
+          test -f dist/index.html || { echo "No dist/index.html produced."; exit 1; }
+          echo "Build size: $(du -sh dist | cut -f1)"
+
+      # --- Deploy (main only) -----------------------------------------------
+      - name: Configure AWS credentials
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          # Preferred: short-lived credentials via OIDC, replacing both
+          # secrets above with:
+          #   role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+      # Two passes, because the cache headers differ.
+      #
+      # Vite fingerprints asset filenames with a content hash, so those files
+      # can be cached indefinitely - a new build produces new names.
+      # index.html must never be cached: it is the file that points at the
+      # current hashed assets, and caching it leaves browsers loading the old
+      # bundle after a deploy.
+      - name: Sync hashed assets to S3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          aws s3 sync dist/ "s3://${{ secrets.S3_BUCKET }}/" \
+            --delete \
+            --cache-control "public,max-age=31536000,immutable" \
+            --exclude "index.html" \
+            --exclude "*.map"
+
+      - name: Upload index.html with no-cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          aws s3 cp dist/index.html "s3://${{ secrets.S3_BUCKET }}/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" \
+            --content-type "text/html"
+
+      - name: Invalidate CloudFront cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: invalidate
+        run: |
+          INVALIDATION_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*" \
+            --query 'Invalidation.Id' --output text)
+          echo "id=$INVALIDATION_ID" >> "$GITHUB_OUTPUT"
+          echo "Created invalidation $INVALIDATION_ID"
+
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --id "$INVALIDATION_ID"
+
+      # --- Verify -----------------------------------------------------------
+      - name: Verify the deployed site
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          DOMAIN=$(aws cloudfront get-distribution \
+            --id "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --query 'Distribution.DomainName' --output text)
+
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${DOMAIN}/")
+          echo "GET / -> $CODE"
+          [ "$CODE" = "200" ] || { echo "Site did not return 200."; exit 1; }
+
+          # A client-side route must be rewritten to index.html with a 200,
+          # which is what proves the SPA custom error responses are working.
+          DEEP=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${DOMAIN}/todos")
+          echo "GET /todos -> $DEEP"
+          [ "$DEEP" = "200" ] || { echo "SPA deep-link rewrite is not working."; exit 1; }
+
+          {
+            echo "### Frontend deployed"
+            echo ""
+            echo "- URL: https://${DOMAIN}"
+            echo "- Invalidation: ${{ steps.invalidate.outputs.id }}"
+            echo "- Commit: \`${GITHUB_SHA::7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
