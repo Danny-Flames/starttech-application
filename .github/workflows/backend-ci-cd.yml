@@ -143,8 +143,12 @@ jobs:
           cache-to: type=gha,mode=max
 
       # --- Vulnerability scan ----------------------------------------------
+      # Pinned to 0.35.0 deliberately. GHSA-69fq-xp46-6x23 (CVE-2026-33634)
+      # records a supply chain compromise in which every trivy-action tag from
+      # 0.0.1 to 0.34.2 was force-pushed with secret-harvesting code. 0.35.0 is
+      # the first tag protected by GitHub immutable releases. Do not downgrade.
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@0.35.0
         with:
           image-ref: ${{ steps.meta.outputs.image }}
           format: 'table'
@@ -155,7 +159,7 @@ jobs:
           exit-code: '0'
 
       - name: Scan image with Trivy (SARIF for code scanning)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@0.35.0
         with:
           image-ref: ${{ steps.meta.outputs.image }}
           format: 'sarif'

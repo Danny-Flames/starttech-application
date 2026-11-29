@@ -27,6 +27,13 @@ CLOUDFRONT_DISTRIBUTION_ID="${CLOUDFRONT_DISTRIBUTION_ID:-}"
 # loaded the page from. Anything absolute here reintroduces mixed content.
 VITE_API_BASE_URL="${VITE_API_BASE_URL:-/api/v1}"
 
+# Git Bash (MSYS) rewrites values that look like absolute POSIX paths into
+# Windows paths when invoking a native program, turning /api/v1 into
+# "C:/Program Files/Git/api/v1". frontend/.env.production is the real source of
+# this value for that reason; this guard stops the shell mangling it as well.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*' 
+
 if [[ -t 1 ]]; then
   BLUE=$'\033[0;34m'; GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; RESET=$'\033[0m'
 else
